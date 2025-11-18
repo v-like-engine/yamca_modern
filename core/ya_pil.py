@@ -1,6 +1,11 @@
 from PIL import Image
 import numpy as np
 import os
+try:
+    from rembg import remove
+    REMBG_AVAILABLE = True
+except ImportError:
+    REMBG_AVAILABLE = False
 
 
 class YaMage:
@@ -15,11 +20,19 @@ class YaMage:
         self.savename = username + '_' + self.name + '_' + str(self.numcopy)
         self.user = username
         self.fromimage(filename)
+        # Store original image for efficient undo/redo
+        self.original_npimage = self.npimage.copy()
+        self.original_x = self.x
+        self.original_y = self.y
+        self.original_size = self.im.size
         self.size = self.im.size
         self.unlog = []
         self.log = ['']
         self.undone = []
         self.done = []
+        # New operation history (replaces image saving)
+        self.operation_history = []
+        self.redo_history = []
         self.lum = 0
         self.cont = 0
         self.red = [0, 0, 0]
@@ -41,6 +54,10 @@ class YaMage:
         self.make_it_an_image(self.savename, True)
 
     def black_and_white_one(self):
+        self.record_operation('_apply_black_and_white')
+        self._apply_black_and_white()
+
+    def _apply_black_and_white(self):
         self.done.append('')
         self.log.append('')
         self.maxcopy = self.numcopy
@@ -55,9 +72,10 @@ class YaMage:
         self.done.append('')
         self.log.append('')
         self.maxcopy = self.numcopy
-        self.npimage[0] = np.array([0 if v < 128 else 255 for v in self.npimage[0]])
-        self.npimage[1] = np.array([0 if v < 128 else 255 for v in self.npimage[1]])
-        self.npimage[2] = np.array([0 if v < 128 else 255 for v in self.npimage[2]])
+        # Vectorized: much faster than list comprehension
+        self.npimage[0] = np.where(self.npimage[0] < 128, 0, 255)
+        self.npimage[1] = np.where(self.npimage[1] < 128, 0, 255)
+        self.npimage[2] = np.where(self.npimage[2] < 128, 0, 255)
 
     def contur(self):
         self.done.append('')
@@ -72,31 +90,35 @@ class YaMage:
         self.done.append('')
         self.log.append('')
         self.maxcopy = self.numcopy
-        self.npimage[0] = np.array([255 - v for v in self.npimage[0]])
-        self.npimage[1] = np.array([255 - v for v in self.npimage[1]])
-        self.npimage[2] = np.array([255 - v for v in self.npimage[2]])
+        # Vectorized: direct array subtraction
+        self.npimage[0] = 255 - self.npimage[0]
+        self.npimage[1] = 255 - self.npimage[1]
+        self.npimage[2] = 255 - self.npimage[2]
 
     def sepia(self):
         self.done.append('')
         self.log.append('')
         self.maxcopy = self.numcopy
         self.prepare_for_miai()
-        x, y = self.x, self.y
-        for i in range(x):
-            for j in range(y):
-                r, g, b = self.npimage[i, j]
-                new_col = (min(255, max(0, int(r * 0.393 + g * 0.769 + b * 0.189))),
-                           min(255, max(0, int(r * 0.349 + g * 0.686 + b * 0.168))),
-                           min(255, max(0, int(r * 0.272 + g * 0.534 + b * 0.131))))
-                self.npimage[i, j] = new_col
+        # Vectorized sepia using matrix multiplication - much faster!
+        sepia_matrix = np.array([
+            [0.393, 0.769, 0.189],
+            [0.349, 0.686, 0.168],
+            [0.272, 0.534, 0.131]
+        ])
+        # Apply transformation to all pixels at once
+        self.npimage = np.dot(self.npimage, sepia_matrix.T)
+        self.npimage = np.clip(self.npimage, 0, 255)
         self.prepare_after_miai()
 
     def luminance(self, value):
         if value != self.lum:
             self.log.append('lum = ' + str(self.lum))
-            self.npimage[0] = np.array([min(255, max(0, v + value - self.lum)) for v in self.npimage[0]])
-            self.npimage[1] = np.array([min(255, max(0, v + value - self.lum)) for v in self.npimage[1]])
-            self.npimage[2] = np.array([min(255, max(0, v + value - self.lum)) for v in self.npimage[2]])
+            # Vectorized luminance adjustment with clipping
+            delta = value - self.lum
+            self.npimage[0] = np.clip(self.npimage[0] + delta, 0, 255)
+            self.npimage[1] = np.clip(self.npimage[1] + delta, 0, 255)
+            self.npimage[2] = np.clip(self.npimage[2] + delta, 0, 255)
             self.lum = value
             self.done.append('lum = ' + str(self.lum))
             self.maxcopy = self.numcopy
@@ -106,10 +128,11 @@ class YaMage:
     def contrast(self, value):
         if value != self.cont:
             self.log.append('cont = ' + str(self.cont))
+            # Vectorized contrast adjustment
             factor = (259 * (value - self.cont + 255)) / (255 * (259 - value + self.cont))
-            self.npimage[0] = np.array([min(255, max(0, 128 + factor * (v - 128))) for v in self.npimage[0]])
-            self.npimage[1] = np.array([min(255, max(0, 128 + factor * (v - 128))) for v in self.npimage[1]])
-            self.npimage[2] = np.array([min(255, max(0, 128 + factor * (v - 128))) for v in self.npimage[2]])
+            self.npimage[0] = np.clip(128 + factor * (self.npimage[0] - 128), 0, 255)
+            self.npimage[1] = np.clip(128 + factor * (self.npimage[1] - 128), 0, 255)
+            self.npimage[2] = np.clip(128 + factor * (self.npimage[2] - 128), 0, 255)
             self.cont = value
             self.done.append('cont = ' + str(self.cont))
             self.maxcopy = self.numcopy
@@ -118,11 +141,8 @@ class YaMage:
 
     def colorfight(self, color, light_fight):
         self.prepare_for_miai()
-        col = [0, 0, 0]
-        col[0] = color[0] / 255
-        col[1] = color[1] / 255
-        col[2] = color[2] / 255
-        x, y = self.x, self.y
+        # Vectorized colorfight - process all pixels at once
+        col = np.array(color, dtype=np.float64) / 255
         self.maxcopy = self.numcopy
         if light_fight:
             self.log.append('light = ' + str(self.light))
@@ -132,39 +152,32 @@ class YaMage:
             self.log.append('shadow = ' + str(self.shadow))
             self.done.append('shadow = ' + str(color))
             self.shadow = str(color)
-        for i in range(x):
-            for j in range(y):
-                r, g, b = self.npimage[i, j]
-                avcol = (r + g + b) // 3
-                if light_fight:
-                    avcolcof = avcol / 255
-                else:
-                    avcolcof = 1 - avcol / 255
-                new_col = (min(255, int(avcolcof * col[0] * 255 + r)),
-                           min(255, int(avcolcof * col[1] * 255 + g)),
-                           min(255, int(avcolcof * col[2] * 255 + b)))
-                self.npimage[i, j] = new_col
+
+        # Calculate average color for all pixels at once
+        avcol = np.mean(self.npimage, axis=2, keepdims=True)
+        if light_fight:
+            avcolcof = avcol / 255
+        else:
+            avcolcof = 1 - avcol / 255
+
+        # Apply color fight to all pixels using broadcasting
+        self.npimage = self.npimage + avcolcof * col * 255
+        self.npimage = np.clip(self.npimage, 0, 255)
         self.prepare_after_miai()
 
     def palette_onecol(self, color):
         self.prepare_for_miai()
-        col = [0, 0, 0]
-        col[0] = color[0] / 255
-        col[1] = color[1] / 255
-        col[2] = color[2] / 255
-        x, y = self.x, self.y
+        # Vectorized palette - process all pixels at once
+        col = np.array(color, dtype=np.float64) / 255
         self.maxcopy = self.numcopy
         self.log.append('palette = ' + str(self.palette))
         self.palette = str(color)
         self.done.append('palette = ' + str(self.palette))
-        for i in range(x):
-            for j in range(y):
-                r, g, b = self.npimage[i, j]
-                avcol = (r + g + b) // 3
-                new_col = (min(255, int(avcol * col[0])),
-                           min(255, int(avcol * col[1])),
-                           min(255, int(avcol * col[2])))
-                self.npimage[i, j] = new_col
+
+        # Calculate average color and apply to all pixels using broadcasting
+        avcol = np.mean(self.npimage, axis=2, keepdims=True)
+        self.npimage = avcol * col
+        self.npimage = np.clip(self.npimage, 0, 255)
         self.prepare_after_miai()
 
     def mx_color(self, color, shade, sat, br):
@@ -349,3 +362,120 @@ class YaMage:
 
     def get_last_save(self):
         return '_'.join(self.savename.split('_')[:-1]) + '_' + str(self.numcopy) + self.filetype
+
+    def remove_background(self):
+        """Remove background from image using AI - saves as PNG with transparency"""
+        if not REMBG_AVAILABLE:
+            print("Error: rembg library not installed. Run: pip install rembg")
+            return False
+
+        self.done.append('')
+        self.log.append('')
+        self.maxcopy = self.numcopy
+
+        # Convert current numpy array to PIL Image
+        self.prepare_for_miai()
+        current_image = Image.fromarray(np.uint8(self.npimage))
+
+        # Remove background using rembg (returns RGBA image)
+        output_image = remove(current_image)
+
+        # Convert back to numpy array (RGBA format)
+        self.npimage = np.array(output_image, dtype='float64')
+
+        # Update dimensions if needed
+        self.x, self.y = self.npimage.shape[0], self.npimage.shape[1]
+
+        # Update the PIL image reference
+        self.im = output_image
+
+        # Change filetype to PNG to support transparency
+        self.filetype = '.png'
+
+        self.prepare_after_miai()
+        return True
+
+    def save_as_png(self, filename):
+        """Save image as PNG (useful for transparency after background removal)"""
+        self.prepare_for_miai()
+        image = Image.fromarray(np.uint8(self.npimage))
+
+        # Ensure filename has .png extension
+        if not filename.endswith('.png'):
+            filename = filename.rsplit('.', 1)[0] + '.png'
+
+        image.save(filename, 'PNG')
+        self.prepare_after_miai()
+        return filename
+
+    def record_operation(self, operation_name, *args, **kwargs):
+        """Record an operation for efficient undo/redo without saving full images"""
+        self.operation_history.append({
+            'name': operation_name,
+            'args': args,
+            'kwargs': kwargs
+        })
+        # Clear redo history when new operation is performed
+        self.redo_history = []
+
+    def replay_operations(self, num_operations=None):
+        """Replay operations from original image - much faster than loading from disk!"""
+        # Reset to original image
+        self.npimage = self.original_npimage.copy()
+        self.x = self.original_x
+        self.y = self.original_y
+        self.size = self.original_size
+
+        # Reset all state
+        self.lum = 0
+        self.cont = 0
+        self.red = [0, 0, 0]
+        self.yellow = [0, 0, 0]
+        self.green = [0, 0, 0]
+        self.cyan = [0, 0, 0]
+        self.blue = [0, 0, 0]
+        self.purple = [0, 0, 0]
+        self.palette = '""'
+        self.light = '""'
+        self.shadow = '""'
+
+        # Replay operations
+        ops_to_replay = self.operation_history[:num_operations] if num_operations else self.operation_history
+        for op in ops_to_replay:
+            method_name = op['name']
+            if hasattr(self, method_name):
+                method = getattr(self, method_name)
+                # Temporarily disable history recording during replay
+                old_history = self.operation_history
+                self.operation_history = []
+
+                try:
+                    method(*op['args'], **op['kwargs'])
+                except:
+                    pass  # Skip operations that fail
+
+                self.operation_history = old_history
+
+    def undo_operation(self):
+        """Undo last operation by replaying without it"""
+        if len(self.operation_history) > 0:
+            # Move last operation to redo history
+            last_op = self.operation_history.pop()
+            self.redo_history.append(last_op)
+
+            # Replay all remaining operations
+            self.replay_operations()
+            return True
+        return False
+
+    def redo_operation(self):
+        """Redo last undone operation"""
+        if len(self.redo_history) > 0:
+            # Move operation back to history
+            op = self.redo_history.pop()
+            self.operation_history.append(op)
+
+            # Replay all operations including the restored one
+            self.replay_operations()
+            return True
+        return False
